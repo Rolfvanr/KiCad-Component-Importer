@@ -5,6 +5,7 @@ import queue
 import sys
 import threading
 import tkinter as tk
+import zipfile
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -12,6 +13,7 @@ from .importer import Importer, Package, PackageError, open_folder, scan_package
 from .kicad_env import find_config_dir, find_kicad_cli
 from .settings import Settings
 from .theme import THEME_MODES, Theme, draw_dot, make_icon, set_dark_titlebar
+from .watcher import FolderWatcher
 
 # status key -> (palette colour of the dot, hollow ring?)
 STATUS_DOTS = {"ready": ("muted", True), "busy": ("accent", False), "done": ("success", False),
@@ -165,6 +167,9 @@ class App(tk.Tk):
         self.busy = False
         self.hover_iid = ""
         self.details_open = False
+        self.watcher: FolderWatcher | None = None
+        self.auto_queue: list[str] = []   # rows found by the watcher, waiting to be imported
+        self._auto_run = False
 
         dot = self.theme.px(10)
         self.dots = {k: tk.PhotoImage(master=self, width=dot, height=dot) for k in STATUS_DOTS}
@@ -181,9 +186,18 @@ class App(tk.Tk):
         self.minsize(int(820 * s), int(520 * s))
         self.deiconify()
         set_dark_titlebar(self, self.theme.dark)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         for p in initial_paths:
             self._add_path(p)
+        self._refresh_watch()
+        if self.settings.watch_enabled:  # resume watching; only files downloaded from now on count
+            self.watch_var.set(True)
+            self._start_watch(announce=False)
         self.after(100, self._poll)
+
+    def _on_close(self):
+        self._stop_watch()
+        self.destroy()
 
     # ---------------------------------------------------------------- layout
 
@@ -218,9 +232,23 @@ class App(tk.Tk):
                    command=lambda: open_folder(self.settings.target().directory)).pack(side="left")
         ttk.Button(actions, text="Settings", command=self._open_settings).pack(side="left", padx=(px(8), 0))
 
+        # auto-import: watch a folder (normally Downloads) while the app is open
+        watch_card = self.theme.card(outer)
+        watch_card.pack(side="top", fill="x", pady=(px(20), 0))
+        w = ttk.Frame(watch_card, style="Card.TFrame", padding=(px(16), px(10)))
+        w.pack(fill="x")
+        self.watch_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(w, text="Auto-import new downloads", style="Switch.TCheckbutton",
+                        variable=self.watch_var, command=self._toggle_watch).pack(side="left")
+        ttk.Button(w, text="Change folder", command=self._change_watch_dir).pack(side="right")
+        self.watch_dot = ttk.Label(w, style="Card.TLabel")
+        self.watch_dot.pack(side="left", padx=(px(18), px(8)))
+        self.watch_status = ttk.Label(w, style="CardMuted.TLabel")
+        self.watch_status.pack(side="left", fill="x", expand=True)
+
         # toolbar
         bar = ttk.Frame(outer)
-        bar.pack(side="top", fill="x", pady=(px(22), px(10)))
+        bar.pack(side="top", fill="x", pady=(px(16), px(10)))
         ttk.Button(bar, text="+  Add zip files", command=self._ask_zips).pack(side="left")
         ttk.Button(bar, text="+  Add folder", command=self._ask_folder).pack(side="left", padx=(px(8), 0))
         self.count_label = ttk.Label(bar, style="Muted.TLabel")
@@ -311,9 +339,10 @@ class App(tk.Tk):
     def _log(self, text: str):
         tag = ("error" if text.startswith("ERROR") or text.startswith("Cannot") else
                "note" if text.startswith(("note:", "WARNING", "KiCad is running")) else
-               "head" if text.startswith("---") else
+               "head" if text.startswith(("---", "New download")) else
                "ok" if text.startswith("Done") else
-               "dim" if text.startswith(("Symbol library saved", "Registered")) else "")
+               "dim" if text.startswith(("Symbol library saved", "Registered", "Watching", "Stopped watching",
+                                         "Ignored")) else "")
         self.log_box.configure(state="normal")
         self.log_box.insert("end", text + "\n", tag)
         self.log_box.see("end")
@@ -427,9 +456,7 @@ class App(tk.Tk):
             self._log(f"Cannot use {path}: {exc}")
             self._show_toast(f"Could not read {Path(path).name}", "error")
             return
-        iid = self.tree.insert("", "end", values=(
-            pkg.name, _short(pkg.symbol_names), _short(pkg.footprint_names), _short(pkg.model_names), ""))
-        self.packages[iid] = pkg
+        iid = self._insert_package(pkg)
         if pkg.importable:
             self._set_status(iid, "ready", "Ready to import")
         else:
@@ -437,23 +464,126 @@ class App(tk.Tk):
         self._refresh_empty()
         self._show_toast("")
 
+    def _insert_package(self, pkg: Package) -> str:
+        iid = self.tree.insert("", "end", values=(
+            pkg.name, _short(pkg.symbol_names), _short(pkg.footprint_names), _short(pkg.model_names), ""))
+        self.packages[iid] = pkg
+        return iid
+
+    def _delete_row(self, iid: str):
+        if self.tree.exists(iid):
+            self.tree.delete(iid)
+        self.packages.pop(iid, None)
+        self.status_kind.pop(iid, None)
+        if iid in self.auto_queue:
+            self.auto_queue.remove(iid)
+
     def _remove_selected(self):
         if self.busy:
             return
         for iid in self.tree.selection():
-            self.tree.delete(iid)
-            self.packages.pop(iid, None)
-            self.status_kind.pop(iid, None)
+            self._delete_row(iid)
         self._refresh_empty()
 
     def _clear(self):
         if self.busy:
             return
-        self.tree.delete(*self.tree.get_children())
-        self.packages.clear()
-        self.status_kind.clear()
+        for iid in list(self.packages):
+            self._delete_row(iid)
         self._refresh_empty()
         self._show_toast("")
+
+    # ---------------------------------------------------------------- auto-import (folder watcher)
+
+    def _refresh_watch(self):
+        folder = Path(self.settings.watch_dir)
+        if self.watcher:
+            self.watch_dot.configure(image=self.dots["done"])
+            self.watch_status.configure(
+                text=f"Watching {_ellipsize(str(folder), 42)}  ·  new component zips are imported")
+        else:
+            self.watch_dot.configure(image=self.dots["ready"])
+            self.watch_status.configure(
+                text=f"Off  ·  imports component zips from {_ellipsize(folder.name or str(folder), 24)} "
+                     "while this window is open")
+
+    def _toggle_watch(self):
+        self.settings.watch_enabled = self.watch_var.get()
+        self.settings.save()
+        if self.settings.watch_enabled:
+            self._start_watch()
+        else:
+            self._stop_watch()
+            self._log("Stopped watching for new downloads")
+            self._show_toast("Auto-import is off")
+
+    def _start_watch(self, announce: bool = True):
+        self._stop_watch()
+        folder = Path(self.settings.watch_dir)
+        watcher = FolderWatcher(folder, self._on_download)
+        try:
+            watcher.start()
+        except OSError as exc:
+            self.watch_var.set(False)
+            self.settings.watch_enabled = False
+            self.settings.save()
+            self._log(f"ERROR: cannot watch {folder}: {exc}")
+            self._show_toast("The folder to watch was not found; choose another with Change folder", "error")
+            self._refresh_watch()
+            return
+        self.watcher = watcher
+        self._log(f"Watching {folder} for new downloads")
+        if announce:
+            self._show_toast(f"Auto-import is on  ·  watching {folder.name or folder}", "success")
+        self._refresh_watch()
+
+    def _stop_watch(self):
+        if self.watcher:
+            self.watcher.stop()
+            self.watcher = None
+        self._refresh_watch()
+
+    def _change_watch_dir(self):
+        d = filedialog.askdirectory(parent=self, title="Folder to watch for new downloads",
+                                    initialdir=self.settings.watch_dir or None)
+        if not d:
+            return
+        self.settings.watch_dir = str(Path(d))
+        self.settings.save()
+        if self.watcher:
+            self._start_watch()
+        else:
+            self._refresh_watch()
+
+    def _on_download(self, path: Path):
+        """Runs on the watcher thread: read the new zip and hand it to the UI thread."""
+        try:
+            self.events.put(("auto", scan_package(path)))
+        except (PackageError, OSError, ValueError, zipfile.BadZipFile) as exc:
+            self.events.put(("log", f"Ignored new download {path.name}: {exc}"))
+
+    def _handle_new_download(self, pkg: Package):
+        if not pkg.importable:
+            self._log(f"Ignored new download {pkg.source.name} (no KiCad files inside)")
+            return
+        for iid, old in list(self.packages.items()):  # re-downloaded file: replace its old row
+            if old.source == pkg.source:
+                self._delete_row(iid)
+        iid = self._insert_package(pkg)
+        self._set_status(iid, "busy", "New download  ·  queued")
+        self.tree.see(iid)
+        self.auto_queue.append(iid)
+        self._log(f"New download: {pkg.source.name}")
+        self._refresh_empty()
+        self._run_auto_queue()
+
+    def _run_auto_queue(self):
+        if self.busy or not self.auto_queue:
+            return
+        todo = [(iid, self.packages[iid]) for iid in self.auto_queue if iid in self.packages]
+        self.auto_queue.clear()
+        if todo:
+            self._run_import(todo, interactive=False)
 
     # ---------------------------------------------------------------- import
 
@@ -465,22 +595,45 @@ class App(tk.Tk):
         if not todo:
             self._show_toast("Add a component download first", "warning")
             return
+        queued = {iid for iid, _ in todo}
+        self.auto_queue = [iid for iid in self.auto_queue if iid not in queued]
+        self._run_import(todo, interactive=True)
+
+    def _run_import(self, todo: list[tuple[str, Package]], interactive: bool):
+        """Start importing; interactive=False (auto-import) never opens dialogs."""
         self.settings.overwrite = self.overwrite_var.get()
         self.settings.save()
+
+        def refuse(message: str, status: str):
+            self._log(f"ERROR: {message}")
+            self._set_details(True)
+            self._show_toast("Auto-import failed — see details", "error")
+            for iid, _ in todo:
+                self._set_status(iid, "error", status)
+
         cli = self.settings.resolved_cli()
-        if cli is None and not messagebox.askyesno(
-                "kicad-cli not found",
-                "kicad-cli (part of KiCad) was not found, so files cannot be converted to the current "
-                "KiCad format. Import them unconverted anyway?", parent=self):
-            return
+        if cli is None:
+            if not interactive:
+                refuse("kicad-cli (part of KiCad) was not found, so the download was not imported.",
+                       "Not imported: kicad-cli not found")
+                return
+            if not messagebox.askyesno(
+                    "kicad-cli not found",
+                    "kicad-cli (part of KiCad) was not found, so files cannot be converted to the current "
+                    "KiCad format. Import them unconverted anyway?", parent=self):
+                return
         importer = Importer(self.settings.target(), cli, self.settings.resolved_config_dir(),
                             overwrite=self.settings.overwrite,
                             log=lambda msg: self.events.put(("log", msg)))
         problems = importer.problems()
         if problems:
-            messagebox.showerror("Cannot import", "\n\n".join(problems), parent=self)
+            if interactive:
+                messagebox.showerror("Cannot import", "\n\n".join(problems), parent=self)
+            else:
+                refuse("\n".join(problems), "Not imported (see details)")
             return
 
+        self._auto_run = not interactive
         self.busy = True
         self.import_btn.configure(state="disabled", text="Importing…")
         self.progress.configure(maximum=len(todo) + 1, value=0)
@@ -509,6 +662,8 @@ class App(tk.Tk):
                     self._log(payload)
                     if payload.startswith("--- ") and self.busy:
                         self._advance_progress()
+                elif kind == "auto":
+                    self._handle_new_download(payload)
                 elif kind == "done":
                     self._finish(payload)
                 elif kind == "failed":
@@ -555,7 +710,12 @@ class App(tk.Tk):
             self._show_toast(f"{ok} imported, {failed} failed — see details", "error")
         else:
             extra = f"  ·  {notes} note{'s' if notes != 1 else ''} in details" if notes else ""
-            self._show_toast(f"✓  {ok} part{'s' if ok != 1 else ''} added to {lib}{extra}", "success")
+            if self._auto_run and ok == 1:
+                what = f"Auto-imported {pairs[0][1].package.name} into {lib}"
+            else:
+                what = f"{'Auto-imported' if self._auto_run else 'Added'} {ok} part{'s' if ok != 1 else ''} " \
+                       f"{'into' if self._auto_run else 'to'} {lib}"
+            self._show_toast(f"✓  {what}{extra}", "success")
         self._end_busy()
 
     def _end_busy(self):
@@ -563,6 +723,8 @@ class App(tk.Tk):
         self.progress.pack_forget()
         self.import_btn.configure(state="normal", text="Import into KiCad")
         self._refresh_empty()
+        if self.auto_queue:  # downloads that arrived while we were busy
+            self.after(300, self._run_auto_queue)
 
 
 def main(paths: list[str] | None = None):

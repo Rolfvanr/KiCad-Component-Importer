@@ -126,6 +126,38 @@ def draw_checkbox(image: tk.PhotoImage, size: int, bg: str, fill: str, border: s
     image.put(" ".join(rows))
 
 
+def draw_switch(image: tk.PhotoImage, height: int, bg: str, track: str, knob: str, on: bool) -> None:
+    """Anti-aliased pill-shaped toggle switch (width = 2 x height)."""
+    ss = 4
+    width = height * 2
+    r = height / 2
+    knob_r = r - max(2.0, height * 0.14)
+    knob_cx = width - r if on else r
+    rows = []
+    for y in range(height):
+        row = []
+        for x in range(width):
+            acc = [0, 0, 0]
+            for sy in range(ss):
+                for sx in range(ss):
+                    fx, fy = x + (sx + 0.5) / ss, y + (sy + 0.5) / ss
+                    cx = min(max(fx, r), width - r)
+                    if (fx - knob_cx) ** 2 + (fy - r) ** 2 <= knob_r ** 2:
+                        c = knob
+                    elif (fx - cx) ** 2 + (fy - r) ** 2 <= (r - 0.25) ** 2:
+                        c = track
+                    else:
+                        c = bg
+                    rr, gg, bb = _rgb(c)
+                    acc[0] += rr
+                    acc[1] += gg
+                    acc[2] += bb
+            n = ss * ss
+            row.append("#%02x%02x%02x" % (round(acc[0] / n), round(acc[1] / n), round(acc[2] / n)))
+        rows.append("{" + " ".join(row) + "}")
+    image.put(" ".join(rows))
+
+
 def make_icon(root: tk.Misc, accent: str, size: int = 64) -> tk.PhotoImage:
     """App icon: an IC package on a rounded accent square."""
     img = tk.PhotoImage(master=root, width=size, height=size)
@@ -301,6 +333,29 @@ class Theme:
             ("Checkbutton.label", {"side": "left", "sticky": "nswe"})]})])
         st.configure("TCheckbutton", background=p["bg"], foreground=p["text"], padding=px(2))
         st.map("TCheckbutton", background=[("active", p["bg"])])
+
+        # toggle switch (a Checkbutton with pill images), used on cards
+        sh = px(20)
+        if not hasattr(self, "_switch_imgs"):
+            self._switch_imgs = {k: tk.PhotoImage(master=self.root, width=sh * 2, height=sh)
+                                 for k in ("off", "off_hover", "on", "on_hover")}
+            i = self._switch_imgs
+            st.element_create("Switch.indicator", "image", i["off"],
+                              ("selected", "active", i["on_hover"]), ("selected", i["on"]),
+                              ("active", i["off_hover"]), width=sh * 2 + px(12), sticky="w")
+        i = self._switch_imgs
+        knob_off = "#ffffff" if not self.dark else p["text"]
+        off_track, off_hover = ("#4a4e57", "#5f646d") if self.dark else ("#c9ced7", "#b5bbc6")
+        draw_switch(i["off"], sh, p["card"], off_track, knob_off, False)
+        draw_switch(i["off_hover"], sh, p["card"], off_hover, knob_off, False)
+        draw_switch(i["on"], sh, p["card"], p["accent"], "#ffffff", True)
+        draw_switch(i["on_hover"], sh, p["card"], p["accent_hover"], "#ffffff", True)
+        st.layout("Switch.TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
+            ("Switch.indicator", {"side": "left", "sticky": ""}),
+            ("Checkbutton.label", {"side": "left", "sticky": "nswe"})]})])
+        st.configure("Switch.TCheckbutton", background=p["card"], foreground=p["text"],
+                     font=self.font_bold, padding=px(2))
+        st.map("Switch.TCheckbutton", background=[("active", p["card"])])
 
         # entry / combobox
         field = dict(fieldbackground=p["card"], foreground=p["text"], bordercolor=p["border"],

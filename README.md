@@ -26,6 +26,18 @@ Double-click **`KiCad Component Importer.pyw`**, or drag one or more zips or fol
 3. In KiCad, the parts appear in the library (default name `ImportedParts`). The Footprint field and 3D
    model are already set.
 
+### Auto-import new downloads
+
+Turn on **Auto-import new downloads** and leave the window open. Every component zip that finishes
+downloading into the watched folder (default: your Downloads folder, change it with **Change folder**)
+is imported automatically.
+
+- It only runs while the app is open. Zips that are already in the folder when watching starts are
+  never touched, so downloads from while the app was closed are not imported automatically.
+- A zip is picked up only once the browser has finished writing it. Zips without KiCad files (any other
+  download) are ignored and do not appear in the list.
+- The switch setting is remembered, so watching resumes the next time you open the app.
+
 The first import adds the library to KiCad's global library tables. If KiCad is running at that
 moment, restart it once. Later imports only change the library files.
 

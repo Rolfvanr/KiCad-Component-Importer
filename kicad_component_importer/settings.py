@@ -28,6 +28,8 @@ class Settings:
     overwrite: bool = True
     last_dir: str = str(Path.home() / "Downloads")
     theme: str = "system"        # system, light or dark
+    watch_enabled: bool = False  # auto-import new downloads while the app is open
+    watch_dir: str = str(Path.home() / "Downloads")
 
     @classmethod
     def load(cls) -> "Settings":
